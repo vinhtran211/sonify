@@ -116,12 +116,111 @@ def get_runtime_status() -> Dict[str, Any]:
     }
 
 
-def get_track_metadata(video_id: str) -> Optional[Dict[str, Any]]:
-    """Fetch title, artist, duration, and thumbnail for a direct yt:<videoId> track via InnerTube."""
+YT_OEMBED_URL = "https://www.youtube.com/oembed"
+
+
+def _split_oembed_artist_title(raw_title: str, raw_author: str) -> Tuple[str, str]:
+    """Split 'Artist - Title (Official Video)' cleanly while keeping Topic-channel titles intact."""
+    title = (raw_title or "").strip()
+    author = _clean_candidate_artist(raw_author or "")
+    if not title:
+        return "", author or "YouTube Music"
+
+    # Topic channels already supply exact song title + clean artist via author_name
+    if (raw_author or "").strip().lower().endswith(" - topic"):
+        return title, author or "YouTube Music"
+
+    if " - " in title:
+        left, right = title.split(" - ", 1)
+        left_clean = left.strip()
+        right_clean = right.strip()
+        if left_clean and right_clean:
+            norm_left = lrc_parser.normalize_key(left_clean)
+            norm_auth = lrc_parser.normalize_key(author)
+            author_is_generic = (
+                not norm_auth
+                or norm_auth in ("youtube music", "various artists", "unknown artist")
+                or any(
+                    tok in norm_auth
+                    for tok in ("vevo", "official", "records", "music", "entertainment", "labels", "tv")
+                )
+            )
+            if (
+                author_is_generic
+                or norm_left == norm_auth
+                or (norm_left and norm_auth and (norm_left in norm_auth or norm_auth in norm_left))
+            ):
+                return right_clean, left_clean
+
+    return title, author or "YouTube Music"
+
+
+def _fetch_oembed_metadata(video_id: str) -> Optional[Dict[str, Any]]:
+    """Fetch clean title/artist/cover via YouTube's official unblocked oEmbed endpoint (works on AWS)."""
     if not security.validate_provider_id("yt", video_id):
         return None
-    if config.is_cloud_env() and not has_cloud_youtube_credentials() and is_cloud_anon_gated():
+    try:
+        oembed_url = (
+            f"{YT_OEMBED_URL}?url=https://www.youtube.com/watch?v={video_id}&format=json"
+        )
+        data = http_client.fetch_json(oembed_url, timeout=4.0)
+        if not isinstance(data, dict):
+            return None
+        raw_title = str(data.get("title") or "").strip()
+        if not raw_title:
+            return None
+        raw_author = str(data.get("author_name") or "").strip()
+        title, artist = _split_oembed_artist_title(raw_title, raw_author)
+        thumb = str(data.get("thumbnail_url") or "").strip() or (
+            f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+        )
+        duration = 0
+        album = ""
+        # Opportunistically enrich duration/album via WEB_REMIX search (works on Render AWS)
+        try:
+            clean_t = lrc_parser.clean_track_title(title)
+            matches = search_songs(f"{artist} {clean_t}".strip(), limit=3)
+            for m in matches:
+                if (m.get("_extra") or {}).get("videoId") == video_id:
+                    duration = int(m.get("duration") or 0)
+                    album = str(m.get("album") or "")
+                    break
+        except Exception:
+            duration = 0
+        return {
+            "id": f"yt:{video_id}",
+            "source": "youtube_music",
+            "title": title,
+            "artist": artist or "YouTube Music",
+            "artistId": "",
+            "album": album,
+            "albumId": "",
+            "duration": duration,
+            "coverSmall": thumb,
+            "coverLarge": thumb,
+            "explicit": False,
+            "releaseDate": "",
+            "previewUrl": "",
+            "streamUrl": f"/api/stream/yt:{video_id}",
+            "_extra": {"videoId": video_id, "videoIdMatchVersion": 2},
+        }
+    except Exception:
         return None
+
+
+def get_track_metadata(video_id: str) -> Optional[Dict[str, Any]]:
+    """Fetch title, artist, duration, and thumbnail for a direct yt:<videoId> track (oEmbed + InnerTube)."""
+    if not security.validate_provider_id("yt", video_id):
+        return None
+
+    # On anonymous cloud IPs (or when gated), use unblocked YouTube oEmbed FIRST (~0.2s on AWS!)
+    if config.is_cloud_env() and not has_cloud_youtube_credentials():
+        oembed = _fetch_oembed_metadata(video_id)
+        if oembed:
+            return oembed
+        if is_cloud_anon_gated():
+            return None
+
     try:
         body = {
             "videoId": video_id,
@@ -154,43 +253,44 @@ def get_track_metadata(video_id: str) -> Optional[Dict[str, Any]]:
         )
         details = data.get("videoDetails") or {}
         title = str(details.get("title") or "").strip()
-        if not title:
-            return None
-        author = _clean_candidate_artist(str(details.get("author") or "YouTube Music"))
-        try:
-            duration = max(0, int(details.get("lengthSeconds") or 0))
-        except Exception:
-            duration = 0
-        thumbs = (details.get("thumbnail") or {}).get("thumbnails") or []
-        cover_small = (
-            str(thumbs[0].get("url") or "")
-            if thumbs and isinstance(thumbs[0], dict)
-            else f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
-        )
-        cover_large = (
-            str(thumbs[-1].get("url") or "")
-            if thumbs and isinstance(thumbs[-1], dict)
-            else f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
-        )
-        return {
-            "id": f"yt:{video_id}",
-            "source": "youtube_music",
-            "title": title,
-            "artist": author or "YouTube Music",
-            "artistId": "",
-            "album": "",
-            "albumId": "",
-            "duration": duration,
-            "coverSmall": cover_small,
-            "coverLarge": cover_large or cover_small,
-            "explicit": False,
-            "releaseDate": "",
-            "previewUrl": "",
-            "streamUrl": f"/api/stream/yt:{video_id}",
-            "_extra": {"videoId": video_id, "videoIdMatchVersion": 2},
-        }
+        if title:
+            author = _clean_candidate_artist(str(details.get("author") or "YouTube Music"))
+            try:
+                duration = max(0, int(details.get("lengthSeconds") or 0))
+            except Exception:
+                duration = 0
+            thumbs = (details.get("thumbnail") or {}).get("thumbnails") or []
+            cover_small = (
+                str(thumbs[0].get("url") or "")
+                if thumbs and isinstance(thumbs[0], dict)
+                else f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+            )
+            cover_large = (
+                str(thumbs[-1].get("url") or "")
+                if thumbs and isinstance(thumbs[-1], dict)
+                else f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+            )
+            return {
+                "id": f"yt:{video_id}",
+                "source": "youtube_music",
+                "title": title,
+                "artist": author or "YouTube Music",
+                "artistId": "",
+                "album": "",
+                "albumId": "",
+                "duration": duration,
+                "coverSmall": cover_small,
+                "coverLarge": cover_large or cover_small,
+                "explicit": False,
+                "releaseDate": "",
+                "previewUrl": "",
+                "streamUrl": f"/api/stream/yt:{video_id}",
+                "_extra": {"videoId": video_id, "videoIdMatchVersion": 2},
+            }
     except Exception:
-        return None
+        pass
+
+    return _fetch_oembed_metadata(video_id)
 
 
 def _ytm_context() -> Dict[str, Any]:
@@ -537,12 +637,15 @@ def _resolve_via_yt_dlp(video_id: str) -> Optional[Tuple[str, str, Dict[str, str
     if config.is_cloud_env() and not has_cloud_youtube_credentials():
         return None
     try:
+        is_cloud = config.is_cloud_env()
         has_creds = has_cloud_youtube_credentials()
         extractor_clients = (
             "youtube:player_client=web,tv_embedded,android,ios"
             if has_creds
             else "youtube:player_client=android,ios,web"
         )
+        sock_timeout = "10" if (is_cloud and has_creds) else "6"
+        sub_timeout = 22 if (is_cloud and has_creds) else 12
         cmd = [
             "yt-dlp",
             "-J",
@@ -553,7 +656,7 @@ def _resolve_via_yt_dlp(video_id: str) -> Optional[Tuple[str, str, Dict[str, str
             "--extractor-args",
             extractor_clients,
             "--socket-timeout",
-            "6",
+            sock_timeout,
         ]
         if shutil.which("deno"):
             cmd.extend(["--js-runtimes", "deno"])
@@ -566,7 +669,7 @@ def _resolve_via_yt_dlp(video_id: str) -> Optional[Tuple[str, str, Dict[str, str
             cmd,
             capture_output=True,
             text=True,
-            timeout=12,
+            timeout=sub_timeout,
             check=False,
         )
         if proc.returncode != 0 or not (proc.stdout or "").strip():
@@ -711,7 +814,18 @@ def _resolve_via_innertube_player(video_id: str) -> Optional[Tuple[str, str, Dic
         ),
     ]
 
-    for client_ctx, ua, extra_hdrs in clients:
+    is_cloud_anon = config.is_cloud_env() and not has_cloud_youtube_credentials()
+    if is_cloud_anon:
+        if is_cloud_anon_gated():
+            return None
+        # Single fast 2.5s ANDROID canary on anonymous cloud IPs; trip 5-min breaker on ANY failure
+        active_clients = clients[:1]
+        req_timeout = 2.5
+    else:
+        active_clients = clients
+        req_timeout = config.STREAM_PROBE_TIMEOUT
+
+    for client_ctx, ua, extra_hdrs in active_clients:
         try:
             body = {
                 "videoId": video_id,
@@ -725,21 +839,12 @@ def _resolve_via_innertube_player(video_id: str) -> Optional[Tuple[str, str, Dic
                 method="POST",
                 headers=req_hdrs,
                 json_body=body,
-                timeout=config.STREAM_PROBE_TIMEOUT,
+                timeout=req_timeout,
             )
             playability = data.get("playabilityStatus") or {}
             play_status = str(playability.get("status") or "").upper()
             if play_status and play_status != "OK":
-                reason_low = str(playability.get("reason") or "").lower()
-                if (
-                    config.is_cloud_env()
-                    and not has_cloud_youtube_credentials()
-                    and play_status in ("LOGIN_REQUIRED", "UNPLAYABLE", "ERROR")
-                    and (
-                        play_status == "LOGIN_REQUIRED"
-                        or any(tok in reason_low for tok in ("bot", "sign in", "confirm"))
-                    )
-                ):
+                if is_cloud_anon:
                     trip_cloud_anon_gate()
                     return None
                 continue
@@ -754,7 +859,7 @@ def _resolve_via_innertube_player(video_id: str) -> Optional[Tuple[str, str, Dic
                 ok, _, resp_hdrs, final_url = http_client.probe_url(
                     audio_url,
                     headers=stream_hdrs,
-                    timeout=config.STREAM_PROBE_TIMEOUT,
+                    timeout=req_timeout,
                     verify_tail=True,
                 )
                 if ok:
@@ -770,7 +875,7 @@ def _resolve_via_innertube_player(video_id: str) -> Optional[Tuple[str, str, Dic
                 ok, _, resp_hdrs, final_url = http_client.probe_url(
                     prog_url,
                     headers=stream_hdrs,
-                    timeout=config.STREAM_PROBE_TIMEOUT,
+                    timeout=req_timeout,
                     verify_tail=False,
                 )
                 if ok:
@@ -779,7 +884,13 @@ def _resolve_via_innertube_player(video_id: str) -> Optional[Tuple[str, str, Dic
                         mime = rc
                     return final_url, mime, stream_hdrs
         except Exception:
+            if is_cloud_anon:
+                trip_cloud_anon_gate()
+                return None
             continue
+
+    if is_cloud_anon:
+        trip_cloud_anon_gate()
     return None
 
 

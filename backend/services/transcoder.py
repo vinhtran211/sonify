@@ -20,6 +20,7 @@ MAX_CACHE_BYTES = 150 * 1024 * 1024  # 150 MiB total disk cap (Render 512MB safe
 MAX_INPUT_BYTES = 80 * 1024 * 1024   # 80 MiB max upstream source size
 MIN_OUTPUT_BYTES = 100_000           # 100 KiB minimum valid full-track output
 TRANSCODE_TIMEOUT_SEC = 30.0
+CLOUD_TRANSCODE_TIMEOUT_SEC = 50.0
 SEM_ACQUIRE_TIMEOUT_SEC = 15.0
 
 _TRANSCODE_SEM = threading.Semaphore(2)
@@ -169,12 +170,16 @@ def _build_ffmpeg_cmd(
         "-map",
         "0:a:0",
     ]
+    if config.is_cloud_env():
+        base.extend(["-threads", "1"])
     if target == "mp3":
         return base + [
             "-c:a",
             "libmp3lame",
             "-b:a",
             "128k",
+            "-compression_level",
+            "7",
             "-ar",
             "44100",
             "-ac",
@@ -227,13 +232,14 @@ def _run_ffmpeg_to_cache(
     if not acquired:
         return None
 
+    timeout_sec = CLOUD_TRANSCODE_TIMEOUT_SEC if config.is_cloud_env() else TRANSCODE_TIMEOUT_SEC
     try:
         cmd = _build_ffmpeg_cmd(ffmpeg_bin, resolved_in, part_out_path, target_norm)
         proc = subprocess.run(
             cmd,
             shell=False,
             capture_output=True,
-            timeout=TRANSCODE_TIMEOUT_SEC,
+            timeout=timeout_sec,
             check=False,
         )
         if (
@@ -255,7 +261,7 @@ def _run_ffmpeg_to_cache(
                 fallback_cmd,
                 shell=False,
                 capture_output=True,
-                timeout=TRANSCODE_TIMEOUT_SEC,
+                timeout=timeout_sec,
                 check=False,
             )
 

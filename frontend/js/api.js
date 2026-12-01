@@ -3,6 +3,7 @@
 async function request(path, options = {}) {
   const init = {
     method: options.method || 'GET',
+    credentials: 'same-origin',
     headers: { Accept: 'application/json', ...(options.headers || {}) },
     signal: options.signal,
   };

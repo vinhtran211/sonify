@@ -37,7 +37,7 @@ PREVIEW_CACHE_TTL = 12.0
 SOUNDCLOUD_HLS_CACHE_TTL = 240.0         # 4 min max TTL for CloudFront signed m3u8 playlists
 TAIL_PASSTHROUGH_GAP = 512 * 1024        # 512 KiB ahead of sequential producer
 TAIL_PASSTHROUGH_MAX_LEN = 2 * 1024 * 1024  # 2 MiB cap for direct tail/seek Range pass-through
-MONOCHROME_PARALLEL_GRACE_SEC = 3.6      # Wait up to 3.6s for studio master FLAC before instant SC fallback
+MONOCHROME_PARALLEL_GRACE_SEC = 2.2      # Wait up to 2.2s for studio master FLAC before instant SC fallback
 PASS2_RESCUE_TIMEOUT_SEC = 6.5           # Bounded parallel Pass-2 relaxed full-track rescue deadline
 
 ALLOWED_STREAM_EXTENSIONS = frozenset(
@@ -297,11 +297,18 @@ class StreamService:
         return None
 
     def _load_track_metadata(self, track_id: str) -> Optional[Dict[str, Any]]:
+        prefix, _, raw_id = track_id.partition(":")
         track = self.db.get_track(track_id, include_extra=True)
         if track:
-            return track
+            # Heal poisoned yt: stub rows where title was stored as raw videoId
+            if not (
+                prefix == "yt"
+                and raw_id
+                and str(track.get("title") or "").strip() == raw_id
+                and not http_client.is_offline_mode()
+            ):
+                return track
 
-        prefix, _, raw_id = track_id.partition(":")
         if prefix == "local":
             lt = offline_catalog.get_offline_track(track_id)
             if lt:
@@ -310,9 +317,10 @@ class StreamService:
             return None
 
         if http_client.is_offline_mode():
-            return None
+            return track
 
         fetched = None
+        should_persist = True
         try:
             if prefix == "dz" and security.validate_provider_id("dz", raw_id):
                 fetched = deezer.get_track(raw_id)
@@ -323,15 +331,19 @@ class StreamService:
             elif prefix == "js" and security.validate_provider_id("js", raw_id):
                 fetched = jiosaavn.get_song_details(raw_id)
             elif prefix == "yt" and security.validate_provider_id("yt", raw_id):
-                fetched = youtube_music.get_track_metadata(raw_id) or {
-                    "id": track_id,
-                    "source": "youtube_music",
-                    "title": raw_id,
-                    "artist": "YouTube Music",
-                    "duration": 0,
-                    "streamUrl": f"/api/stream/{track_id}",
-                    "_extra": {"videoId": raw_id},
-                }
+                fetched = youtube_music.get_track_metadata(raw_id)
+                if not fetched:
+                    # Never poison SQLite tracks_cache with a raw-videoId stub!
+                    should_persist = False
+                    fetched = {
+                        "id": track_id,
+                        "source": "youtube_music",
+                        "title": raw_id,
+                        "artist": "YouTube Music",
+                        "duration": 0,
+                        "streamUrl": f"/api/stream/{track_id}",
+                        "_extra": {"videoId": raw_id},
+                    }
             elif prefix == "mc" and security.validate_provider_id("mc", raw_id):
                 fetched = {
                     "id": track_id,
@@ -346,9 +358,11 @@ class StreamService:
             fetched = None
 
         if fetched:
-            self.db.upsert_track(fetched)
-            return self.db.get_track(track_id, include_extra=True)
-        return None
+            if should_persist:
+                self.db.upsert_track(fetched)
+                return self.db.get_track(track_id, include_extra=True)
+            return fetched
+        return track
 
     def _tier5_offline_wav(self, track_id: str, duration: int = 45) -> ResolvedStream:
         wav_data = offline_catalog.synthesize_track_wav(
@@ -1033,25 +1047,34 @@ class StreamService:
             attempts.append({"provider": "jiosaavn-native", "outcome": "failed", "ms": int((time.monotonic() - t0) * 1000)})
 
         if prefix == "yt" and raw_id and not yt_excluded:
-            t0 = time.monotonic()
-            try:
-                yt_res = youtube_music.resolve_audio_stream(raw_id)
-                if yt_res and yt_res[3] not in excluded:
-                    attempts.append({"provider": yt_res[3], "outcome": "ok", "ms": int((time.monotonic() - t0) * 1000)})
-                    resolved = ResolvedStream(
-                        track_id=track_id,
-                        mode="full",
-                        source=yt_res[3],
-                        content_type=yt_res[1],
-                        url=yt_res[0],
-                        headers=yt_res[2],
-                        diagnostics=list(attempts),
-                    )
-                    self._store_cache(resolved)
-                    return resolved
-            except Exception:
-                pass
-            attempts.append({"provider": "youtube-native", "outcome": "failed", "ms": int((time.monotonic() - t0) * 1000)})
+            if (
+                config.is_cloud_env()
+                and not youtube_music.has_cloud_youtube_credentials()
+                and youtube_music.is_cloud_anon_gated()
+            ):
+                attempts.append(
+                    {"provider": "youtube-native", "outcome": "skipped_cloud_anon_gated", "ms": 0}
+                )
+            else:
+                t0 = time.monotonic()
+                try:
+                    yt_res = youtube_music.resolve_audio_stream(raw_id)
+                    if yt_res and yt_res[3] not in excluded:
+                        attempts.append({"provider": yt_res[3], "outcome": "ok", "ms": int((time.monotonic() - t0) * 1000)})
+                        resolved = ResolvedStream(
+                            track_id=track_id,
+                            mode="full",
+                            source=yt_res[3],
+                            content_type=yt_res[1],
+                            url=yt_res[0],
+                            headers=yt_res[2],
+                            diagnostics=list(attempts),
+                        )
+                        self._store_cache(resolved)
+                        return resolved
+                except Exception:
+                    pass
+                attempts.append({"provider": "youtube-native", "outcome": "failed", "ms": int((time.monotonic() - t0) * 1000)})
 
         if prefix == "mc" and raw_id and "monochrome" not in excluded:
             attempts.append({"provider": "monochrome-native", "outcome": "ok", "ms": 0})
@@ -1627,6 +1650,9 @@ class StreamService:
             except Exception:
                 pass
 
+        if transcode_mode and should_prewarm and not prewarm:
+            self._prewarm_transcode_async(track_id, resolved, transcode_mode)
+
         payload: Dict[str, Any] = {
             "trackId": track_id,
             "streamUrl": f"/api/stream/{track_id}",
@@ -2013,6 +2039,64 @@ class StreamService:
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
 
+    def _transcode_cache_key(self, track_id: str, resolved: ResolvedStream) -> str:
+        mc_id = _extract_monochrome_id(resolved)
+        return f"{track_id}|{resolved.source}|{mc_id or (resolved.url[:120] if resolved.url else 'local')}"
+
+    def _run_transcode_for_resolved(
+        self, track_id: str, resolved: ResolvedStream, transcode_mode: str
+    ) -> Optional[Tuple[Path, str]]:
+        mc_id = _extract_monochrome_id(resolved)
+        sc_m3u8 = resolved.headers.get("X-SC-M3U8") if resolved.source == "soundcloud" else None
+        cache_key = self._transcode_cache_key(track_id, resolved)
+
+        result = transcoder.get_cached(cache_key, transcode_mode)
+        if result:
+            return result
+        try:
+            if mc_id:
+                cached_mc = monochrome.ensure_track_cached(mc_id)
+                if cached_mc and cached_mc[0].is_file():
+                    return transcoder.transcode_file(
+                        cached_mc[0], cache_key, target=transcode_mode
+                    )
+            elif resolved.local_bytes is not None:
+                return transcoder.transcode_bytes(
+                    resolved.local_bytes, cache_key, target=transcode_mode
+                )
+            elif sc_m3u8:
+                sc_key = resolved.headers.get("X-SC-Cache-Key") or ""
+                assembled = soundcloud.assemble_hls_segments(
+                    sc_m3u8, cache_key=sc_key, mime_hint=resolved.content_type
+                )
+                if assembled:
+                    return transcoder.transcode_bytes(
+                        assembled[0], cache_key, target=transcode_mode
+                    )
+            elif resolved.url:
+                return transcoder.transcode_stream_url(
+                    resolved.url, resolved.headers, cache_key, target=transcode_mode
+                )
+        except Exception:
+            return None
+        return None
+
+    def _prewarm_transcode_async(
+        self, track_id: str, resolved: ResolvedStream, transcode_mode: str
+    ) -> None:
+        """Start background transcoding during /info so /api/stream/{id}.mp3 serves immediately."""
+        cache_key = self._transcode_cache_key(track_id, resolved)
+        if transcoder.get_cached(cache_key, transcode_mode):
+            return
+
+        def _worker() -> None:
+            self._run_transcode_for_resolved(track_id, resolved, transcode_mode)
+
+        try:
+            threading.Thread(target=_worker, name="sonify-transcode-prewarm", daemon=True).start()
+        except Exception:
+            pass
+
     def _try_serve_transcoded(
         self,
         handler: Any,
@@ -2023,39 +2107,7 @@ class StreamService:
         head_only: bool,
     ) -> bool:
         """Compact or MP3-transcode resolved audio via hardened transcoder.py and serve with Range support."""
-        mc_id = _extract_monochrome_id(resolved)
-        sc_m3u8 = resolved.headers.get("X-SC-M3U8") if resolved.source == "soundcloud" else None
-        cache_key = f"{track_id}|{resolved.source}|{mc_id or (resolved.url[:120] if resolved.url else 'local')}"
-
-        result = transcoder.get_cached(cache_key, transcode_mode)
-        if not result:
-            try:
-                if mc_id:
-                    cached_mc = monochrome.ensure_track_cached(mc_id)
-                    if cached_mc and cached_mc[0].is_file():
-                        result = transcoder.transcode_file(
-                            cached_mc[0], cache_key, target=transcode_mode
-                        )
-                elif resolved.local_bytes is not None:
-                    result = transcoder.transcode_bytes(
-                        resolved.local_bytes, cache_key, target=transcode_mode
-                    )
-                elif sc_m3u8:
-                    sc_key = resolved.headers.get("X-SC-Cache-Key") or ""
-                    assembled = soundcloud.assemble_hls_segments(
-                        sc_m3u8, cache_key=sc_key, mime_hint=resolved.content_type
-                    )
-                    if assembled:
-                        result = transcoder.transcode_bytes(
-                            assembled[0], cache_key, target=transcode_mode
-                        )
-                elif resolved.url:
-                    result = transcoder.transcode_stream_url(
-                        resolved.url, resolved.headers, cache_key, target=transcode_mode
-                    )
-            except Exception:
-                result = None
-
+        result = self._run_transcode_for_resolved(track_id, resolved, transcode_mode)
         if not result:
             return False
 

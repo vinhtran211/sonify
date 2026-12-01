@@ -27,6 +27,14 @@ _SEARCH_NOISE_KEYWORDS = (
     "mashup",
     "8d audio",
     "reverb",
+    "quintet",
+    "quartet",
+    "orchestra",
+    "ensemble",
+    "philharmonic",
+    "string tribute",
+    "piano tribute",
+    "music box",
 )
 _SEARCH_NOISE_PATTERNS = [
     re.compile(rf"(?<!\w){re.escape(kw)}(?!\w)", re.IGNORECASE)
@@ -452,6 +460,8 @@ class CatalogService:
 
             art_tokens = set(full_art_norm.split()) if full_art_norm else set()
             title_tokens = set(title_norm.split()) if title_norm else set()
+            extra_query_tokens = q_tokens - title_tokens
+            artist_explains_extra = bool(extra_query_tokens and (extra_query_tokens & art_tokens))
             artist_hits_query = bool(q_tokens and art_tokens and (q_tokens & art_tokens))
             title_hits_query = bool(q_tokens and title_tokens and (q_tokens & title_tokens))
             title_in_q = bool(title_norm and len(title_norm) >= 2 and title_norm in q_norm)
@@ -463,11 +473,11 @@ class CatalogService:
             exact_artist = bool(q_norm and (art_norm == q_norm or q_norm in art_norm or q_norm in full_art_norm))
 
             exact_boost = 0.0
-            if title_in_q and art_in_q:
+            if title_in_q and art_in_q and artist_explains_extra:
                 # Query contains BOTH the exact track title AND the actual credited artist (e.g. "Blinding Lights The Weeknd")
                 exact_boost = 0.42
-            elif artist_hits_query and title_hits_query and q_tokens.issubset(title_tokens | art_tokens):
-                # Every query token is explained across real title + real artist
+            elif artist_explains_extra and title_hits_query and q_tokens.issubset(title_tokens | art_tokens):
+                # Every query token is explained across real title + real artist (artist must explain non-title tokens!)
                 exact_boost = 0.36
             elif exact_artist:
                 exact_boost = 0.28 if art_norm == q_norm else 0.20
@@ -479,7 +489,7 @@ class CatalogService:
                     exact_boost = 0.25 if src != "audius" else 0.14
                 else:
                     exact_boost = 0.16 if src != "audius" else 0.06
-            elif artist_hits_query and title_hits_query:
+            elif artist_explains_extra and title_hits_query:
                 exact_boost = 0.18
 
             rank_boost = (

@@ -580,6 +580,10 @@ class SonifyRequestHandler(BaseHTTPRequestHandler):
                     )
                     return
                 raw_stream_segment = urllib.parse.unquote(rest).strip("/")
+                try:
+                    self.request.settimeout(60.0)
+                except OSError:
+                    pass
                 lower_seg = raw_stream_segment.lower()
                 inferred_fmt = ""
                 if lower_seg.endswith(".mp3"):
