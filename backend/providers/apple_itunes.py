@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -10,6 +11,11 @@ from backend import config, http_client
 
 APPLE_RSS_BASE = "https://rss.marketingtools.apple.com/api/v2"
 ITUNES_BASE = "https://itunes.apple.com"
+
+
+def _nfc(text: Any, default: str = "") -> str:
+    val = str(text or default)
+    return unicodedata.normalize("NFC", val) if val else val
 
 
 def _upscale_artwork(url: str, size: int) -> str:
@@ -31,10 +37,10 @@ def _normalize_itunes_song(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return {
         "id": f"it:{tid}",
         "source": "itunes",
-        "title": str(raw.get("trackName") or "Untitled"),
-        "artist": str(raw.get("artistName") or "Unknown Artist"),
+        "title": _nfc(raw.get("trackName"), "Untitled"),
+        "artist": _nfc(raw.get("artistName"), "Unknown Artist"),
         "artistId": f"it:{artist_id}" if artist_id else "",
-        "album": str(raw.get("collectionName") or ""),
+        "album": _nfc(raw.get("collectionName"), ""),
         "albumId": f"it:{album_id}" if album_id else "",
         "duration": duration_ms // 1000 if duration_ms > 0 else 0,
         "coverSmall": _upscale_artwork(art, 300),
@@ -57,8 +63,8 @@ def _normalize_rss_song(raw: Dict[str, Any], enriched: Optional[Dict[str, Any]] 
     return {
         "id": f"it:{tid}",
         "source": "itunes",
-        "title": str(raw.get("name") or "Untitled"),
-        "artist": str(raw.get("artistName") or "Unknown Artist"),
+        "title": _nfc(raw.get("name"), "Untitled"),
+        "artist": _nfc(raw.get("artistName"), "Unknown Artist"),
         "artistId": f"it:{artist_id}" if artist_id else "",
         "album": "",
         "albumId": "",
@@ -81,8 +87,8 @@ def _normalize_rss_album(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return {
         "id": f"it:{aid}",
         "source": "itunes",
-        "title": str(raw.get("name") or "Untitled Album"),
-        "artist": str(raw.get("artistName") or "Various Artists"),
+        "title": _nfc(raw.get("name"), "Untitled Album"),
+        "artist": _nfc(raw.get("artistName"), "Various Artists"),
         "artistId": f"it:{artist_id}" if artist_id else "",
         "coverSmall": _upscale_artwork(art, 300),
         "coverLarge": _upscale_artwork(art, 600),
@@ -171,12 +177,12 @@ def get_artist(raw_id: str) -> Optional[Tuple[Dict[str, Any], List[Dict[str, Any
                     }
     if not artist_row and not tracks:
         return None
-    name = (artist_row or {}).get("artistName") or (tracks[0]["artist"] if tracks else "Unknown Artist")
+    name = _nfc((artist_row or {}).get("artistName"), tracks[0]["artist"] if tracks else "Unknown Artist")
     pic = tracks[0]["coverLarge"] if tracks else ""
     artist = {
         "id": f"it:{raw_id}",
         "source": "itunes",
-        "name": str(name),
+        "name": name,
         "pictureSmall": tracks[0]["coverSmall"] if tracks else "",
         "pictureLarge": pic,
         "fans": 0,
@@ -207,8 +213,8 @@ def get_album(raw_id: str) -> Optional[Tuple[Dict[str, Any], List[Dict[str, Any]
     album = {
         "id": f"it:{raw_id}",
         "source": "itunes",
-        "title": str((col or {}).get("collectionName") or (tracks[0]["album"] if tracks else "Untitled Album")),
-        "artist": str((col or {}).get("artistName") or (tracks[0]["artist"] if tracks else "Various Artists")),
+        "title": _nfc((col or {}).get("collectionName"), tracks[0]["album"] if tracks else "Untitled Album"),
+        "artist": _nfc((col or {}).get("artistName"), tracks[0]["artist"] if tracks else "Various Artists"),
         "artistId": f"it:{artist_id}" if artist_id else (tracks[0]["artistId"] if tracks else ""),
         "coverSmall": _upscale_artwork(art, 300) if art else (tracks[0]["coverSmall"] if tracks else ""),
         "coverLarge": _upscale_artwork(art, 600) if art else (tracks[0]["coverLarge"] if tracks else ""),

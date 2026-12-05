@@ -25,6 +25,7 @@ from backend.providers import (
     deezer,
     jiosaavn,
     monochrome,
+    nhaccuatui,
     soundcloud,
     youtube_music,
 )
@@ -761,6 +762,61 @@ class StreamService:
             )
         return None
 
+    def _try_resolve_nhaccuatui(
+        self,
+        track_id: str,
+        title: str,
+        artist: str,
+        duration: int,
+        excluded: Set[str],
+        attempts: List[Dict[str, Any]],
+        relaxed: bool = False,
+        store_cache: bool = True,
+        quality: str = "auto",
+    ) -> Optional[ResolvedStream]:
+        if not title or "nhaccuatui" in excluded:
+            return None
+        prov_label = "nhaccuatui-rescue" if relaxed else "nhaccuatui"
+        prefer_quality = (
+            "compact"
+            if quality in ("compact", "fast")
+            else ("lossless" if quality == "lossless" else "auto")
+        )
+        t0 = time.monotonic()
+        try:
+            try:
+                nct_match = nhaccuatui.find_best_stream(
+                    title, artist, duration, relaxed=relaxed, prefer_quality=prefer_quality
+                )
+            except TypeError as exc:
+                if "relaxed" in str(exc) or "prefer_quality" in str(exc):
+                    if relaxed:
+                        return None
+                    nct_match = nhaccuatui.find_best_stream(title, artist, duration)
+                else:
+                    raise
+            ms = int((time.monotonic() - t0) * 1000)
+            if nct_match:
+                attempts.append({"provider": prov_label, "outcome": "ok", "ms": ms})
+                resolved = ResolvedStream(
+                    track_id=track_id,
+                    mode="full",
+                    source="nhaccuatui",
+                    content_type=nct_match[1],
+                    url=nct_match[0],
+                    headers=dict(nct_match[2]),
+                    diagnostics=list(attempts),
+                )
+                if store_cache:
+                    self._store_cache(resolved)
+                return resolved
+            attempts.append({"provider": prov_label, "outcome": "no_match", "ms": ms})
+        except Exception:
+            attempts.append(
+                {"provider": prov_label, "outcome": "error", "ms": int((time.monotonic() - t0) * 1000)}
+            )
+        return None
+
     def _try_resolve_audius(
         self,
         track_id: str,
@@ -822,12 +878,12 @@ class StreamService:
         attempts: List[Dict[str, Any]],
         quality: str = "auto",
     ) -> Optional[ResolvedStream]:
-        """Pass 2 (Relaxed Full-Track Rescue): runs concurrently across Monochrome, JioSaavn, SoundCloud, and Bilibili."""
+        """Pass 2 (Relaxed Full-Track Rescue): runs concurrently across Monochrome, NhacCuaTui, JioSaavn, SoundCloud, and Bilibili."""
         if not title:
             return None
 
         tasks: Dict[str, Any] = {}
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=5)
         try:
             if "monochrome" not in excluded and prefix != "mc":
                 def _run_mc_r():
@@ -888,13 +944,26 @@ class StreamService:
 
                 tasks["bilibili"] = pool.submit(_run_bili_r)
 
+            if "nhaccuatui" not in excluded:
+                def _run_nct_r():
+                    local_att: List[Dict[str, Any]] = []
+                    res = self._try_resolve_nhaccuatui(
+                        track_id, title, artist, duration, excluded, local_att,
+                        relaxed=True, store_cache=False, quality=quality,
+                    )
+                    for e in local_att:
+                        e["parallel"] = True
+                    return res, local_att
+
+                tasks["nhaccuatui"] = pool.submit(_run_nct_r)
+
             if tasks:
                 if quality == "compact":
-                    priority = ("soundcloud", "jiosaavn", "bilibili", "monochrome")
+                    priority = ("soundcloud", "nhaccuatui", "jiosaavn", "bilibili", "monochrome")
                 elif quality == "fast":
-                    priority = ("soundcloud", "jiosaavn", "monochrome", "bilibili")
+                    priority = ("soundcloud", "nhaccuatui", "jiosaavn", "monochrome", "bilibili")
                 else:
-                    priority = ("monochrome", "jiosaavn", "soundcloud", "bilibili")
+                    priority = ("monochrome", "nhaccuatui", "jiosaavn", "soundcloud", "bilibili")
                 deadline = time.monotonic() + PASS2_RESCUE_TIMEOUT_SEC
                 for prov in priority:
                     fut = tasks.get(prov)
@@ -1134,6 +1203,13 @@ class StreamService:
                     if sc_resolved:
                         return sc_resolved
 
+                nct_resolved = self._try_resolve_nhaccuatui(
+                    track_id, title, artist, duration, excluded, attempts,
+                    store_cache=False, quality="compact",
+                )
+                if nct_resolved:
+                    return nct_resolved
+
                 js_resolved = self._try_resolve_jiosaavn(
                     track_id, title, artist, duration, excluded, attempts,
                     store_cache=False, prefer_compact=True,
@@ -1325,6 +1401,13 @@ class StreamService:
                         if sc_resolved:
                             return sc_resolved
 
+                # Tier 3.5 (Cloud): NhacCuaTui 320k MP3 / Lossless FLAC (proxy-only, cloud-safe)
+                nct_resolved = self._try_resolve_nhaccuatui(
+                    track_id, title, artist, duration, excluded, attempts, quality=quality
+                )
+                if nct_resolved:
+                    return nct_resolved
+
                 # Tier 4 (Cloud): JioSaavn 320kbps
                 js_resolved = self._try_resolve_jiosaavn(
                     track_id, title, artist, duration, excluded, attempts
@@ -1360,12 +1443,19 @@ class StreamService:
                 attempts.append({"provider": "youtube", "outcome": "no_match", "ms": ms})
 
             if quality == "compact":
-                # Local Compact: SoundCloud -> JioSaavn 160k -> Bilibili -> Audius -> Monochrome (compacted)
+                # Local Compact: SoundCloud -> NhacCuaTui 128k -> JioSaavn 160k -> Bilibili -> Audius -> Monochrome (compacted)
                 sc_resolved = self._try_resolve_soundcloud(
                     track_id, title, artist, duration, excluded, attempts, store_cache=False
                 )
                 if sc_resolved:
                     return sc_resolved
+
+                nct_resolved = self._try_resolve_nhaccuatui(
+                    track_id, title, artist, duration, excluded, attempts,
+                    store_cache=False, quality="compact",
+                )
+                if nct_resolved:
+                    return nct_resolved
 
                 js_resolved = self._try_resolve_jiosaavn(
                     track_id, title, artist, duration, excluded, attempts,
@@ -1425,6 +1515,13 @@ class StreamService:
                 )
                 if sc_resolved:
                     return sc_resolved
+
+                # Tier 4.2 (Local): NhacCuaTui 320k MP3 / Lossless FLAC (proxy-only)
+                nct_resolved = self._try_resolve_nhaccuatui(
+                    track_id, title, artist, duration, excluded, attempts, quality=quality
+                )
+                if nct_resolved:
+                    return nct_resolved
 
                 # Tier 4.5 (Local): Bilibili DASH Audio (proxied with Referer)
                 bili_resolved = self._try_resolve_bilibili(

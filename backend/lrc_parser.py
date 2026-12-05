@@ -140,17 +140,18 @@ def lrc_to_plain(lrc_text: str) -> str:
 
 
 def clean_track_title(title: str) -> str:
-    """Strip video/remaster/featuring noise from track titles for accurate matching."""
-    cleaned = (title or "").strip()
+    """Strip video/remaster/featuring noise from track titles and normalize Unicode to NFC."""
+    raw = unicodedata.normalize("NFC", (title or "").strip())
+    cleaned = raw
     for pattern in _TITLE_NOISE_RE:
         cleaned = pattern.sub("", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" -–—")
-    return cleaned or (title or "").strip()
+    return cleaned or raw
 
 
 def extract_primary_artist(artist: str) -> str:
-    """Extract the primary artist name from multi-artist credit strings."""
-    raw = (artist or "").strip()
+    """Extract the primary artist name from multi-artist credit strings (NFC-normalized)."""
+    raw = unicodedata.normalize("NFC", (artist or "").strip())
     if not raw:
         return ""
     parts = _ARTIST_SPLIT_RE.split(raw)

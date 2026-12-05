@@ -35,6 +35,11 @@ _SEARCH_NOISE_KEYWORDS = (
     "string tribute",
     "piano tribute",
     "music box",
+    "flute",
+    "bamboo flute",
+    "saxophone",
+    "cello",
+    "harp",
 )
 _SEARCH_NOISE_PATTERNS = [
     re.compile(rf"(?<!\w){re.escape(kw)}(?!\w)", re.IGNORECASE)
@@ -480,7 +485,10 @@ class CatalogService:
                 # Every query token is explained across real title + real artist (artist must explain non-title tokens!)
                 exact_boost = 0.36
             elif exact_artist:
-                exact_boost = 0.28 if art_norm == q_norm else 0.20
+                if src == "audius":
+                    exact_boost = 0.14 if art_norm == q_norm else 0.10
+                else:
+                    exact_boost = 0.28 if art_norm == q_norm else 0.20
             elif exact_title:
                 # If query is multi-word and artist has ZERO overlap, this is likely a bootleg/reupload embedding artist in title
                 if len(q_tokens) >= 3 and not artist_hits_query:

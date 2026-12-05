@@ -45,6 +45,7 @@ class TestZeroVoluntaryPreviewsAndTwoPassRescue(unittest.TestCase):
         with mock.patch.dict(os.environ, {"RENDER": "true"}, clear=True), \
              mock.patch("backend.providers.monochrome.find_best_stream", return_value=None), \
              mock.patch("backend.providers.soundcloud.find_best_stream", return_value=None), \
+             mock.patch("backend.providers.nhaccuatui.find_best_stream", return_value=None), \
              mock.patch("backend.providers.jiosaavn.find_best_stream", return_value=None), \
              mock.patch("backend.providers.bilibili.find_best_stream", return_value=None), \
              mock.patch("backend.providers.audius.find_best_stream", return_value=None), \
@@ -59,6 +60,7 @@ class TestZeroVoluntaryPreviewsAndTwoPassRescue(unittest.TestCase):
         with mock.patch.dict(os.environ, {"RENDER": "true", "SONIFY_ALLOW_PREVIEWS": "1"}, clear=True), \
              mock.patch("backend.providers.monochrome.find_best_stream", return_value=None), \
              mock.patch("backend.providers.soundcloud.find_best_stream", return_value=None), \
+             mock.patch("backend.providers.nhaccuatui.find_best_stream", return_value=None), \
              mock.patch("backend.providers.jiosaavn.find_best_stream", return_value=None), \
              mock.patch("backend.providers.bilibili.find_best_stream", return_value=None), \
              mock.patch("backend.providers.audius.find_best_stream", return_value=None), \
@@ -110,6 +112,7 @@ class TestZeroVoluntaryPreviewsAndTwoPassRescue(unittest.TestCase):
         with mock.patch.dict(os.environ, {"RENDER": "true"}, clear=True), \
              mock.patch("backend.providers.monochrome.find_best_stream", return_value=None), \
              mock.patch("backend.providers.soundcloud.find_best_stream", return_value=None), \
+             mock.patch("backend.providers.nhaccuatui.find_best_stream", return_value=None), \
              mock.patch("backend.providers.jiosaavn.find_best_stream", return_value=None), \
              mock.patch("backend.providers.audius.find_best_stream", return_value=None), \
              mock.patch("backend.providers.bilibili.find_best_stream", side_effect=bili_side_effect):

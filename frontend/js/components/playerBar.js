@@ -266,6 +266,10 @@ export function updatePlayerBar() {
         const srcLabel =
           rawSrc === 'monochrome'
             ? 'Lossless FLAC'
+            : rawSrc === 'nhaccuatui'
+            ? (st.streamContentType === 'audio/flac' ? 'Lossless FLAC' : 'Studio MP3')
+            : rawSrc === 'nhaccuatui-mp3'
+            ? 'Compact MP3'
             : rawSrc === 'youtube-mp3' || rawSrc === 'yt-dlp-mp3' || rawSrc === 'youtube-innertube-mp3'
             ? 'YouTube MP3'
             : rawSrc === 'youtube-compact' || rawSrc === 'yt-dlp-compact' || rawSrc === 'youtube-innertube-compact' || rawSrc === 'youtube-direct'
